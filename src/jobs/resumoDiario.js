@@ -1,21 +1,6 @@
-const nodemailer = require('nodemailer');
 const { buscarEstatisticas } = require('../utils/clienteCache');
 
 const EMAIL_DESTINO = 'eduardo@clinicalituania.com.br';
-
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.GMAIL_USER,
-    pass: process.env.GMAIL_PASS,
-  },
-  // Sem isso, o nodemailer usa timeouts padrão que às vezes não bastam pra
-  // rede do Railway conversar com o Gmail, e o erro genérico "Connection
-  // timeout" aparece sem dar mais nenhuma pista do que aconteceu.
-  connectionTimeout: 15000,
-  greetingTimeout: 15000,
-  socketTimeout: 20000,
-});
 
 async function enviarResumoDiario(tentativa = 1) {
   try {
@@ -130,17 +115,38 @@ async function enviarResumoDiario(tentativa = 1) {
 </body>
 </html>`;
 
-    await transporter.sendMail({
-      from: `"FisioBot — Clínica Lituânia" <${process.env.GMAIL_USER}>`,
-      to: EMAIL_DESTINO,
-      subject: `📊 Relatório FisioBot — ${hoje}`,
-      html,
+    // Migrado de nodemailer/Gmail (SMTP) para a API HTTP da Resend em 26/11/2026.
+    // Causa raiz do "Connection timeout" diário: plataformas de hospedagem como o
+    // Railway costumam bloquear conexões SMTP de saída (portas 465/587) por
+    // padrão, como proteção antispam — então a conexão nunca se estabelecia,
+    // independente da senha configurada. A API da Resend usa HTTPS normal
+    // (mesmo princípio das chamadas à Groq/Cerebras), sem depender de porta SMTP.
+    // Sem domínio verificado na Resend, o remetente precisa ser
+    // onboarding@resend.dev, e só é possível enviar para o e-mail da própria
+    // conta Resend — suficiente aqui, já que o destino é o e-mail do Kadu.
+    const resposta = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
+      },
+      body: JSON.stringify({
+        from: 'FisioBot — Clínica Lituânia <onboarding@resend.dev>',
+        to: [EMAIL_DESTINO],
+        subject: `📊 Relatório FisioBot — ${hoje}`,
+        html,
+      }),
     });
 
-    console.log('Resumo diário enviado por email!');
+    const data = await resposta.json();
+    if (!resposta.ok) {
+      throw new Error(data?.message || `Resend respondeu ${resposta.status}`);
+    }
+
+    console.log('Resumo diário enviado por email! (Resend id:', data.id, ')');
   } catch (err) {
     console.error(`Erro resumo diário (tentativa ${tentativa}):`, err.message);
-    // Falha de conexão costuma ser passageira — tenta mais uma vez antes de
+    // Falha costuma ser passageira — tenta mais uma vez antes de
     // desistir de vez e perder o relatório do dia inteiro.
     if (tentativa < 2) {
       console.log('[RESUMO-DIARIO] Tentando novamente em 30s...');
