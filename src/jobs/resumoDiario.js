@@ -2,6 +2,23 @@ const { buscarEstatisticas } = require('../utils/clienteCache');
 
 const EMAIL_DESTINO = 'eduardo@clinicalituania.com.br';
 
+// Formata o tempo desde o último contato: minutos, horas ou dias.
+// Antes só havia min/horas, então um lead de 100 dias aparecia como "2515h".
+function formatarTempo(minutos) {
+  if (minutos < 60) return `${minutos} min`;
+  const horas = Math.round(minutos / 60);
+  if (horas < 48) return `${horas}h`;
+  return `${Math.round(horas / 24)} dias`;
+}
+
+// Mascara o telefone no e-mail (ex: 5511****0209) — o número completo
+// continua disponível no dashboard.
+function mascararTelefone(tel) {
+  const t = String(tel || '').replace(/\D/g, '');
+  if (t.length < 8) return t || '-';
+  return `${t.slice(0, 4)}****${t.slice(-4)}`;
+}
+
 async function enviarResumoDiario(tentativa = 1) {
   try {
     const stats = await buscarEstatisticas();
@@ -16,10 +33,10 @@ async function enviarResumoDiario(tentativa = 1) {
 
     const leadsHTML = stats.leadsNaoConvertidos.slice(0, 10).map(l => {
       const tempo = Math.round((Date.now() - new Date(l.ultima_mensagem_em)) / 1000 / 60);
-      const tempoStr = tempo < 60 ? `${tempo} min` : `${Math.round(tempo/60)}h`;
+      const tempoStr = formatarTempo(tempo);
       return `<tr>
         <td>${l.nome || 'Desconhecido'}</td>
-        <td>${l.telefone}</td>
+        <td>${mascararTelefone(l.telefone)}</td>
         <td>${l.especialidade || '-'}</td>
         <td>${tempoStr} atrás</td>
         <td>${l.tentativas_reativacao}x</td>
@@ -78,7 +95,7 @@ async function enviarResumoDiario(tentativa = 1) {
       </div>
       <div class="card vermelho">
         <div class="num">${stats.naoRespondidos}</div>
-        <div class="lbl">Não respondidos</div>
+        <div class="lbl">Leads sem agendamento</div>
       </div>
       <div class="card roxo">
         <div class="num">${stats.humanos}</div>
@@ -86,7 +103,7 @@ async function enviarResumoDiario(tentativa = 1) {
       </div>
       <div class="card cinza">
         <div class="num">${stats.ativas}</div>
-        <div class="lbl">Conversas ativas</div>
+        <div class="lbl">Ativas (24h)</div>
       </div>
     </div>
 
@@ -96,7 +113,7 @@ async function enviarResumoDiario(tentativa = 1) {
       <tbody>${espTop || '<tr><td colspan="2">Sem dados</td></tr>'}</tbody>
     </table>
 
-    <h3>⚠️ Leads não convertidos</h3>
+    <h3>⚠️ Leads sem agendamento (últimos 14 dias)</h3>
     <table>
       <thead>
         <tr><th>Nome</th><th>Telefone</th><th>Especialidade</th><th>Último contato</th><th>Tentativas</th></tr>
