@@ -6,7 +6,7 @@ const { validarCPF, limparCPF, validarCelular, limparCelular } = require('../uti
 const {
   buscarClientePorTelefone, salvarClientePorTelefone,
   registrarLead, registrarConversa, marcarAgendou,
-  marcarRespondeuRemarketing, marcarNaoReativar
+  marcarRespondeuRemarketing, marcarNaoReativar, marcarTransferidoHumano
 } = require('../utils/clienteCache');
 
 const CONTATO_HUMANO = `📞 (11) 2268-3195\n💬 WhatsApp: (11) 98728-1427\n\nHorário: Segunda a Sexta, 7h às 20h`;
@@ -167,6 +167,10 @@ function orientacaoRoupa(regiao) {
 }
 
 async function transferirParaRecepcao(telefone) {
+  // Registra a transferência no banco (antes só a sessão mudava, então o
+  // relatório mostrava sempre "Recepção humana 0" e o lead continuava
+  // aparecendo como pendente).
+  await marcarTransferidoHumano(telefone);
   await setSessao(telefone, { etapa: 'atendimento_humano' });
   await enviarMensagem(telefone, `Estamos transferindo seu contato para a recepção. Em breve um atendente dará continuidade ao seu atendimento! 😊`);
 }
