@@ -224,15 +224,25 @@ async function incrementarTentativaReativacao(telefone) {
 async function buscarEstatisticas(dias = 30) {
   try {
     const total = await pool.query(`SELECT COUNT(*) FROM conversas WHERE criado_em > NOW() - ($1 || ' days')::interval`, [dias]);
-    const ativas = await pool.query(`SELECT COUNT(*) FROM conversas WHERE status = 'ativa'`);
+    // Antes contava TODAS as conversas que nunca foram encerradas, acumulado desde
+    // o início (a maioria dos leads some sem agendar, então nunca era encerrada).
+    // Agora só conta conversas abertas com atividade nas últimas 24 horas.
+    const ativas = await pool.query(`
+      SELECT COUNT(*) FROM conversas
+      WHERE status = 'ativa' AND atualizado_em > NOW() - INTERVAL '24 hours'
+    `);
     const agendamentos = await pool.query(`SELECT COUNT(*) FROM conversas WHERE agendou = TRUE AND criado_em > NOW() - ($1 || ' days')::interval`, [dias]);
     const humanos = await pool.query(`SELECT COUNT(*) FROM conversas WHERE transferido_humano = TRUE AND criado_em > NOW() - ($1 || ' days')::interval`, [dias]);
     const leads = await pool.query(`SELECT COUNT(*) FROM leads WHERE status = 'lead' AND criado_em > NOW() - ($1 || ' days')::interval`, [dias]);
+    // "Não respondidos" = leads ainda em aberto (sem agendamento, sem recepção humana e
+    // sem remarketing enviado) que ficaram em silêncio há mais de 2 horas. Antes não
+    // havia limite de data: somava leads de qualquer época. Agora respeita o período.
     const naoRespondidos = await pool.query(`
-      SELECT COUNT(*) FROM leads
+      SELECT COUNT(DISTINCT telefone) FROM leads
       WHERE status IN ('lead', 'respondeu')
       AND ultima_mensagem_em < NOW() - INTERVAL '2 hours'
-    `);
+      AND ultima_mensagem_em > NOW() - ($1 || ' days')::interval
+    `, [dias]);
     // Antes travado em 7 dias fixos — agora acompanha o mesmo período
     // selecionado no dashboard (7/30/90 dias), pra dar visão de tendência
     // real em vez de só uma semana isolada.
@@ -246,12 +256,20 @@ async function buscarEstatisticas(dias = 30) {
       WHERE criado_em > NOW() - ($1 || ' days')::interval
       GROUP BY especialidade ORDER BY total DESC
     `, [dias]);
+    // O DISTINCT ON (telefone) exige ORDER BY telefone primeiro, então antes a lista
+    // saía em ordem de número de telefone (e sem limite de data, trazendo leads de
+    // 100+ dias). Agora a consulta de dentro só elimina duplicados e a de fora ordena
+    // do mais recente para o mais antigo, limitada aos últimos 14 dias.
     const leadsNaoConvertidos = await pool.query(`
-      SELECT DISTINCT ON (telefone) telefone, nome, especialidade, ultima_mensagem_em, tentativas_reativacao
-      FROM leads
-      WHERE status IN ('lead', 'respondeu')
-      AND ultima_mensagem_em < NOW() - INTERVAL '1 hour'
-      ORDER BY telefone, ultima_mensagem_em DESC
+      SELECT * FROM (
+        SELECT DISTINCT ON (telefone) telefone, nome, especialidade, ultima_mensagem_em, tentativas_reativacao
+        FROM leads
+        WHERE status IN ('lead', 'respondeu')
+        AND ultima_mensagem_em < NOW() - INTERVAL '1 hour'
+        AND ultima_mensagem_em > NOW() - INTERVAL '14 days'
+        ORDER BY telefone, ultima_mensagem_em DESC
+      ) t
+      ORDER BY ultima_mensagem_em DESC
       LIMIT 20
     `);
 
