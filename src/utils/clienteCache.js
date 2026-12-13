@@ -17,6 +17,11 @@ async function inicializarBanco() {
   await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS etapa TEXT`);
   await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS criado_em TIMESTAMP DEFAULT NOW()`);
   await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW()`);
+  // Origem do lead (Google Ads, Meta Ads, site...) e resultado dos casos que
+  // foram pra recepção (ver detectarOrigem e marcarResultadoRecepcao).
+  await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS origem TEXT`);
+  await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS resultado_humano TEXT`);
+  await pool.query(`ALTER TABLE leads ADD COLUMN IF NOT EXISTS origem TEXT`);
 }
 
 inicializarBanco().catch(console.error);
@@ -43,12 +48,39 @@ async function salvarClientePorTelefone(telefone, dados) {
   }
 }
 
+// Origem do lead, reconhecida pela mensagem inicial. Cada anúncio/botão abre o
+// WhatsApp com um texto pré-preenchido diferente — é isso que liga o relatório
+// às campanhas. Os padrões são comparados em minúsculas e SEM acento. Pra
+// cadastrar uma origem nova, é só incluir uma linha aqui (e usar o mesmo texto
+// na mensagem pré-preenchida do anúncio).
+const ORIGENS_LEAD = [
+  { origem: 'google_ads', padroes: ['vim pelo google', 'vim do google', 'anuncio do google'] },
+  { origem: 'meta_ads', padroes: ['vim pelo instagram', 'vim pelo facebook', 'vim do instagram', 'vim do facebook', 'anuncio do instagram', 'anuncio do facebook'] },
+  // Texto padrão do botão de WhatsApp do site (o mesmo de FRASES_ATIVACAO no index.js)
+  { origem: 'site_botao', padroes: ['gostaria de mais informacoes sobre a terapia'] },
+];
+
+function semAcento(texto) {
+  return String(texto || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+function detectarOrigem(texto) {
+  const t = semAcento(texto);
+  if (!t) return null;
+  const achada = ORIGENS_LEAD.find(o => o.padroes.some(p => t.includes(p)));
+  return achada ? achada.origem : null;
+}
+
 async function registrarLead(telefone, nome, especialidade) {
   try {
     const existe = await pool.query('SELECT id FROM leads WHERE telefone = $1', [telefone]);
     if (existe.rows.length === 0) {
       await pool.query(
-        `INSERT INTO leads (telefone, nome, especialidade, status, ultima_mensagem_em) VALUES ($1, $2, $3, 'lead', NOW())`,
+        `INSERT INTO leads (telefone, nome, especialidade, status, ultima_mensagem_em, origem)
+         VALUES ($1, $2, $3, 'lead', NOW(),
+           (SELECT origem FROM conversas
+            WHERE telefone = $1 AND origem IS NOT NULL AND criado_em > NOW() - INTERVAL '7 days'
+            ORDER BY criado_em DESC LIMIT 1))`,
         [telefone, nome || 'Desconhecido', especialidade]
       );
     } else {
@@ -63,17 +95,21 @@ async function registrarLead(telefone, nome, especialidade) {
   }
 }
 
-async function registrarConversa(telefone) {
+async function registrarConversa(telefone, texto = null) {
   try {
+    // A origem só é reconhecida em mensagens que batem com algum padrão de
+    // ORIGENS_LEAD; as demais ficam sem origem (aparecem como "não identificada").
+    const origem = detectarOrigem(texto);
     const existe = await pool.query(
       `SELECT id FROM conversas WHERE telefone = $1 AND DATE(criado_em) = CURRENT_DATE`, [telefone]
     );
     if (existe.rows.length === 0) {
-      await pool.query(`INSERT INTO conversas (telefone, status) VALUES ($1, 'ativa')`, [telefone]);
+      await pool.query(`INSERT INTO conversas (telefone, status, origem) VALUES ($1, 'ativa', $2)`, [telefone, origem]);
     } else {
       await pool.query(
-        `UPDATE conversas SET atualizado_em = NOW() WHERE telefone = $1 AND DATE(criado_em) = CURRENT_DATE`,
-        [telefone]
+        `UPDATE conversas SET atualizado_em = NOW(), origem = COALESCE(origem, $2)
+         WHERE telefone = $1 AND DATE(criado_em) = CURRENT_DATE`,
+        [telefone, origem]
       );
     }
   } catch (err) {
@@ -110,6 +146,28 @@ async function marcarTransferidoHumano(telefone) {
     );
   } catch (err) {
     console.error('Erro marcarTransferidoHumano:', err.message);
+  }
+}
+
+// Quando a recepção escreve algo como "agendado"/"marcado" pra um paciente que o
+// bot transferiu, registra que esse caso PROVAVELMENTE terminou em agendamento.
+// É uma estimativa por palavra-chave (o bot não vê o Fisiosoft da recepção) —
+// serve pra ter ordem de grandeza no relatório, não contagem exata. Não mexe em
+// atualizado_em de propósito, pra não distorcer o "conversas ativas".
+async function marcarResultadoRecepcao(telefone) {
+  try {
+    await pool.query(
+      `UPDATE conversas SET resultado_humano = 'agendou'
+       WHERE resultado_humano IS NULL
+       AND id = (
+         SELECT id FROM conversas
+         WHERE telefone = $1 AND transferido_humano = TRUE AND criado_em > NOW() - INTERVAL '7 days'
+         ORDER BY criado_em DESC LIMIT 1
+       )`,
+      [telefone]
+    );
+  } catch (err) {
+    console.error('Erro marcarResultadoRecepcao:', err.message);
   }
 }
 
@@ -273,8 +331,29 @@ async function buscarEstatisticas(dias = 30) {
       LIMIT 20
     `);
 
+    // Conversão "de verdade": entre os leads NOVOS do período (quem chegou até a
+    // escolha de especialidade pela primeira vez), quantos agendaram. Antes a
+    // taxa dividia agendamentos pelo total de CONVERSAS, que inclui dúvidas
+    // soltas, propostas de parceiros, currículos etc. — por isso parecia ~5%.
+    const leadsNovos = await pool.query(`SELECT COUNT(*) FROM leads WHERE criado_em > NOW() - ($1 || ' days')::interval`, [dias]);
+    const leadsNovosAgendaram = await pool.query(`SELECT COUNT(*) FROM leads WHERE agendou_em IS NOT NULL AND criado_em > NOW() - ($1 || ' days')::interval`, [dias]);
+    // Dos casos que o bot transferiu pra recepção, quantos provavelmente
+    // viraram agendamento (ver marcarResultadoRecepcao).
+    const humanosAgendaram = await pool.query(`SELECT COUNT(*) FROM conversas WHERE transferido_humano = TRUE AND resultado_humano = 'agendou' AND criado_em > NOW() - ($1 || ' days')::interval`, [dias]);
+    const porOrigem = await pool.query(`
+      SELECT COALESCE(origem, 'nao_identificada') AS origem,
+             COUNT(*) AS leads,
+             SUM(CASE WHEN agendou_em IS NOT NULL THEN 1 ELSE 0 END) AS agendaram
+      FROM leads WHERE criado_em > NOW() - ($1 || ' days')::interval
+      GROUP BY COALESCE(origem, 'nao_identificada') ORDER BY leads DESC
+    `, [dias]);
+
     return {
       dias,
+      leadsNovos: parseInt(leadsNovos.rows[0].count),
+      leadsNovosAgendaram: parseInt(leadsNovosAgendaram.rows[0].count),
+      humanosAgendaram: parseInt(humanosAgendaram.rows[0].count),
+      porOrigem: porOrigem.rows.map(r => ({ origem: r.origem, leads: parseInt(r.leads), agendaram: parseInt(r.agendaram) })),
       total: parseInt(total.rows[0].count),
       ativas: parseInt(ativas.rows[0].count),
       agendamentos: parseInt(agendamentos.rows[0].count),
@@ -298,6 +377,7 @@ module.exports = {
   registrarConversa,
   marcarAgendou,
   marcarTransferidoHumano,
+  marcarResultadoRecepcao,
   marcarEncerrado,
   marcarNaoReativar,
   marcarRespondeuRemarketing,
@@ -305,4 +385,5 @@ module.exports = {
   buscarLeadsParaReativar,
   incrementarTentativaReativacao,
   buscarEstatisticas,
+  detectarOrigem,
 };
