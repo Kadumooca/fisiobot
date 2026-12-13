@@ -19,13 +19,35 @@ function mascararTelefone(tel) {
   return `${t.slice(0, 4)}****${t.slice(-4)}`;
 }
 
+const ROTULOS_ORIGEM = {
+  google_ads: 'Google Ads',
+  meta_ads: 'Meta Ads (Instagram/Facebook)',
+  site_botao: 'Site (botão de WhatsApp)',
+  nao_identificada: 'Não identificada (orgânico / outros)',
+};
+
+function pct(parte, todo) {
+  return todo > 0 ? Math.round((parte / todo) * 100) : 0;
+}
+
 async function enviarResumoDiario(tentativa = 1) {
   try {
     const stats = await buscarEstatisticas();
     if (!stats) return;
 
     const hoje = new Date().toLocaleDateString('pt-BR');
-    const taxa = stats.total > 0 ? Math.round((stats.agendamentos / stats.total) * 100) : 0;
+    // Conversão = leads novos que agendaram ÷ leads novos (e não ÷ conversas,
+    // que incluem dúvidas soltas, parceiros, currículos etc.).
+    const taxa = pct(stats.leadsNovosAgendaram, stats.leadsNovos);
+
+    const origemHTML = (stats.porOrigem || []).map(o => `<tr>
+        <td>${ROTULOS_ORIGEM[o.origem] || o.origem}</td>
+        <td>${o.leads}</td>
+        <td>${o.agendaram}</td>
+        <td><b>${pct(o.agendaram, o.leads)}%</b></td>
+      </tr>`).join('');
+
+    const humanosSemConfirmacao = Math.max(0, stats.humanos - stats.humanosAgendaram);
 
     const espTop = stats.porEspecialidade.slice(0, 3)
       .map((e, i) => `<tr><td>${i+1}. ${e.especialidade || 'Outros'}</td><td><b>${e.total} leads</b></td></tr>`)
@@ -85,27 +107,43 @@ async function enviarResumoDiario(tentativa = 1) {
         <div class="num">${stats.total}</div>
         <div class="lbl">Conversas (30 dias)</div>
       </div>
+      <div class="card azul">
+        <div class="num">${stats.leadsNovos}</div>
+        <div class="lbl">Leads novos</div>
+      </div>
       <div class="card verde">
-        <div class="num">${stats.agendamentos}</div>
-        <div class="lbl">Agendamentos</div>
+        <div class="num">${stats.leadsNovosAgendaram}</div>
+        <div class="lbl">Leads que agendaram</div>
       </div>
       <div class="card laranja">
         <div class="num">${taxa}%</div>
-        <div class="lbl">Conversão</div>
+        <div class="lbl">Conversão de leads</div>
+      </div>
+      <div class="card roxo">
+        <div class="num">${stats.humanos}</div>
+        <div class="lbl">Transferidos p/ recepção</div>
       </div>
       <div class="card vermelho">
         <div class="num">${stats.naoRespondidos}</div>
         <div class="lbl">Leads sem agendamento</div>
       </div>
-      <div class="card roxo">
-        <div class="num">${stats.humanos}</div>
-        <div class="lbl">Recepção humana</div>
-      </div>
-      <div class="card cinza">
-        <div class="num">${stats.ativas}</div>
-        <div class="lbl">Ativas (24h)</div>
-      </div>
     </div>
+
+    <h3>📣 Origem dos leads (30 dias)</h3>
+    <table>
+      <thead><tr><th>Origem</th><th>Leads</th><th>Agendaram</th><th>Conversão</th></tr></thead>
+      <tbody>${origemHTML || '<tr><td colspan="4" style="text-align:center;color:#999">Sem dados</td></tr>'}</tbody>
+    </table>
+
+    <h3>👥 Casos transferidos para a recepção (30 dias)</h3>
+    <table>
+      <tbody>
+        <tr><td>Transferidos pelo bot</td><td><b>${stats.humanos}</b></td></tr>
+        <tr><td>Com agendamento (provável)</td><td><b>${stats.humanosAgendaram}</b></td></tr>
+        <tr><td>Sem confirmação de agendamento</td><td><b>${humanosSemConfirmacao}</b></td></tr>
+      </tbody>
+    </table>
+    <p style="font-size:11px;color:#999;margin:6px 0 0">"Provável" = a recepção escreveu algo como "agendado" ou "marcado" na conversa. É uma estimativa, não vem da agenda.</p>
 
     <h3>🏥 Top especialidades</h3>
     <table>
@@ -126,7 +164,8 @@ async function enviarResumoDiario(tentativa = 1) {
     </div>
   </div>
   <div class="footer">
-    Relatório gerado automaticamente pelo FisioBot • Clínica Lituânia
+    Relatório gerado automaticamente pelo FisioBot • Clínica Lituânia<br>
+    <span style="font-size:11px">Lead = pessoa que chegou à escolha de especialidade pela primeira vez. A origem só é identificada em leads que chegam depois da ativação do rastreamento e cuja mensagem inicial é a de um anúncio ou do botão do site.</span>
   </div>
 </div>
 </body>
