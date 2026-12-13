@@ -72,7 +72,7 @@ const ORIGENS_LEAD = [
   ]},
   // Texto padrão do botão de WhatsApp do site (o mesmo de FRASES_ATIVACAO no
   // index.js), sem nenhum rastro de anúncio: visita direta/orgânica no site.
-  { origem: 'site_botao', padroes: ['gostaria de mais informacoes sobre a terapia'] },
+  { origem: 'site_botao', padroes: ['ola clinica lituania, gostaria de mais informacoes', 'gostaria de mais informacoes sobre a terapia'] },
 ];
 
 function semAcento(texto) {
