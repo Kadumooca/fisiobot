@@ -199,7 +199,7 @@ async function processarMensagemInterna(telefone, mensagem) {
   const sessao = await getSessao(telefone);
 
   await marcarRespondeuRemarketing(telefone);
-  await registrarConversa(telefone);
+  await registrarConversa(telefone, texto);
 
   if (FRASES_NAO_REATIVAR.some(f => textoLower.includes(f))) {
     await marcarNaoReativar(telefone);
