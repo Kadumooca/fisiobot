@@ -54,8 +54,9 @@ let ultimaMensagemRecebidaEm = Date.now();
 
 const PALAVRAS_ATIVACAO = ['olá', 'ola', 'oi', 'bom dia', 'boa tarde', 'boa noite'];
 const FRASES_ATIVACAO = [
-  'olá clínica lituânia, gostaria de mais informações sobre a terapia',
-  'ola clinica lituania, gostaria de mais informacoes sobre a terapia',
+  // Prefixo curto: cobre "...sobre a terapia X" e "...sobre o RPG" (botão do Join.chat)
+  'olá clínica lituânia, gostaria de mais informações',
+  'ola clinica lituania, gostaria de mais informacoes',
   'olá, gostaria de mais informações',
   'ola, gostaria de mais informacoes',
   // Mensagens pré-preenchidas dos anúncios (a origem do lead é reconhecida por
