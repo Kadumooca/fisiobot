@@ -54,9 +54,22 @@ async function salvarClientePorTelefone(telefone, dados) {
 // cadastrar uma origem nova, é só incluir uma linha aqui (e usar o mesmo texto
 // na mensagem pré-preenchida do anúncio).
 const ORIGENS_LEAD = [
-  { origem: 'google_ads', padroes: ['vim pelo google', 'vim do google', 'anuncio do google'] },
-  { origem: 'meta_ads', padroes: ['vim pelo instagram', 'vim pelo facebook', 'vim do instagram', 'vim do facebook', 'anuncio do instagram', 'anuncio do facebook'] },
-  // Texto padrão do botão de WhatsApp do site (o mesmo de FRASES_ATIVACAO no index.js)
+  // Google Ads: mensagem pré-preenchida do anúncio OU rastro de clique do Google
+  // na URL que o botão do site manda junto (variável {HREF} do Join.chat):
+  // gclid/gbraid/wbraid são os IDs de clique do Google Ads.
+  { origem: 'google_ads', padroes: [
+    'vim pelo google', 'vim do google', 'anuncio do google',
+    'gclid=', 'gbraid=', 'wbraid=', 'utm_source=google',
+  ]},
+  // Meta: mensagem pré-preenchida do anúncio de conversa OU rastro de clique
+  // do Facebook/Instagram na URL do site (fbclid / utm_source).
+  { origem: 'meta_ads', padroes: [
+    'vim pelo instagram', 'vim pelo facebook', 'vim do instagram', 'vim do facebook',
+    'anuncio do instagram', 'anuncio do facebook',
+    'fbclid=', 'utm_source=facebook', 'utm_source=instagram', 'utm_source=meta',
+  ]},
+  // Texto padrão do botão de WhatsApp do site (o mesmo de FRASES_ATIVACAO no
+  // index.js), sem nenhum rastro de anúncio: visita direta/orgânica no site.
   { origem: 'site_botao', padroes: ['gostaria de mais informacoes sobre a terapia'] },
 ];
 
