@@ -21,8 +21,8 @@ function mascararTelefone(tel) {
 
 const ROTULOS_ORIGEM = {
   google_ads: 'Google Ads',
-  meta_ads: 'Meta Ads (Instagram/Facebook)',
-  site_botao: 'Site (botão de WhatsApp)',
+  meta_ads: 'Meta (Instagram/Facebook)',
+  site_botao: 'Site, sem anúncio identificado',
   nao_identificada: 'Não identificada (orgânico / outros)',
 };
 
