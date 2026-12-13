@@ -60,6 +60,7 @@ const ORIGENS_LEAD = [
   { origem: 'google_ads', padroes: [
     'vim pelo google', 'vim do google', 'anuncio do google',
     'gclid=', 'gbraid=', 'wbraid=', 'utm_source=google',
+    '[ref: google]', // marca curta fixa usada nos botões das páginas de destino dos anúncios
   ]},
   // Meta: mensagem pré-preenchida do anúncio de conversa OU rastro de clique
   // do Facebook/Instagram na URL do site (fbclid / utm_source).
@@ -67,6 +68,7 @@ const ORIGENS_LEAD = [
     'vim pelo instagram', 'vim pelo facebook', 'vim do instagram', 'vim do facebook',
     'anuncio do instagram', 'anuncio do facebook',
     'fbclid=', 'utm_source=facebook', 'utm_source=instagram', 'utm_source=meta',
+    '[ref: meta]',
   ]},
   // Texto padrão do botão de WhatsApp do site (o mesmo de FRASES_ATIVACAO no
   // index.js), sem nenhum rastro de anúncio: visita direta/orgânica no site.
