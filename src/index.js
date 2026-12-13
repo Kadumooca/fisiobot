@@ -6,7 +6,7 @@ const { executarRemarketing } = require('./jobs/remarketing');
 const { enviarResumoDiario } = require('./jobs/resumoDiario');
 const { enviarMensagem, ehMensagemDoBot, envioBotRecente } = require('./services/whatsapp');
 const { getSessao, setSessao } = require('./utils/sessao');
-const { marcarNaoReativar } = require('./utils/clienteCache');
+const { marcarNaoReativar, marcarResultadoRecepcao } = require('./utils/clienteCache');
 const dashboardRouter = require('./routes/dashboard');
 const pool = require('./utils/db');
 
@@ -58,6 +58,10 @@ const FRASES_ATIVACAO = [
   'ola clinica lituania, gostaria de mais informacoes sobre a terapia',
   'olá, gostaria de mais informações',
   'ola, gostaria de mais informacoes',
+  // Mensagens pré-preenchidas dos anúncios (a origem do lead é reconhecida por
+  // elas — ver ORIGENS_LEAD em clienteCache.js). Sem isso, um paciente antigo
+  // (sessão encerrada) que clicasse no anúncio seria silenciado pelo bot.
+  'olá, vim pelo', 'ola, vim pelo', 'olá, vim do', 'ola, vim do',
 ];
 
 // Padrões que indicam encerramento pela recepção
@@ -133,6 +137,104 @@ function detectarEncerramentoRecepcao(texto) {
   return PADROES_ENCERRAMENTO_RECEPCAO.some(p => lower.includes(p));
 }
 
+// Quando a recepção escreve que o paciente ficou agendado/marcado, o caso que o
+// bot transferiu é contado como "provável agendamento" no relatório. Estimativa
+// por palavra-chave — o bot não enxerga a agenda que a recepção usa.
+const PADROES_AGENDAMENTO_RECEPCAO = [
+  /\bagendad[oa]s?\b/, /\bagendei\b/, /\bmarquei\b/, /\bmarcad[oa]s?\b/,
+  /\bte esperamos\b/, /\bte aguardamos\b/,
+];
+
+function detectarAgendamentoPelaRecepcao(texto) {
+  if (!texto) return false;
+  const lower = texto.toLowerCase();
+  return PADROES_AGENDAMENTO_RECEPCAO.some(r => r.test(lower));
+}
+
+// ── Mensagens de paciente que chegaram ATRASADAS ────────────────────────────
+// O filtro [HISTORICO-IGNORADO] descarta de propósito eventos com mais de 60s
+// (replay de histórico depois de reconectar), pra não reabrir conversas
+// antigas. Só que, quando a conexão do WhatsApp cai e volta, mensagens REAIS de
+// pacientes chegam junto com esse replay — e eram descartadas em silêncio:
+// nem o bot respondia, nem a recepção ficava sabendo (foi o que aconteceu de
+// 7 a 9/12/2026: ~44h sem nenhuma mensagem processada).
+// Agora o bot continua NÃO respondendo a elas (responder algo de horas atrás
+// como se fosse agora seria pior), mas avisa a recepção/admin com a lista de
+// quem provavelmente ficou sem resposta.
+const JANELA_MAX_ATRASO_SEG = 48 * 60 * 60;      // acima disso é histórico antigo, não vale alertar
+const ESPERA_AGRUPAR_ATRASADAS_MS = 2 * 60 * 1000; // junta o lote do replay num alerta só
+const INTERVALO_MIN_ALERTA_ATRASADAS_MS = 30 * 60 * 1000;
+const atrasadasPendentes = new Map(); // telefone -> { trecho, idadeSegundos }
+let timerAlertaAtrasadas = null;
+let ultimoAlertaAtrasadasEm = 0;
+
+function formatarIdade(segundos) {
+  const min = Math.round(segundos / 60);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  const resto = min % 60;
+  return resto ? `${h}h${String(resto).padStart(2, '0')}` : `${h}h`;
+}
+
+async function registrarMensagemAtrasada(body, remoteJid, idadeSegundos) {
+  if (body.data?.key?.fromMe) return;                       // fala da própria clínica
+  if (idadeSegundos > JANELA_MAX_ATRASO_SEG) return;
+  const telefone = remoteJid?.replace('@s.whatsapp.net', '');
+  if (!telefone || telefone.includes('@')) return;          // grupos, status, broadcast
+  if (NUMEROS_INTERNOS.has(telefone)) return;
+  const texto = body.data?.message?.conversation ||
+                body.data?.message?.extendedTextMessage?.text ||
+                (detectarMidia(body) ? '[mídia]' : null);
+  if (!texto) return;
+  if (ultimaMensagemNossa.has(telefone)) return;            // recepção já falou com essa pessoa
+
+  // Só alerta se NADA aconteceu com esse paciente depois da mensagem: nenhuma
+  // atividade registrada em "conversas" desde então e a sessão não está nas
+  // mãos da recepção. Isso filtra o grosso do replay, que é histórico que já
+  // tinha sido respondido normalmente.
+  const { rows } = await pool.query(
+    `SELECT
+       (SELECT dados->>'etapa' FROM sessoes WHERE telefone = $1) AS etapa,
+       EXISTS (SELECT 1 FROM conversas
+               WHERE telefone = $1 AND atualizado_em > NOW() - ($2 || ' seconds')::interval) AS respondida`,
+    [telefone, String(Math.round(idadeSegundos))]
+  );
+  if (rows[0]?.etapa === 'atendimento_humano') return;
+  if (rows[0]?.respondida) return;
+
+  atrasadasPendentes.set(telefone, { trecho: texto.replace(/\s+/g, ' ').slice(0, 50), idadeSegundos });
+  if (timerAlertaAtrasadas) clearTimeout(timerAlertaAtrasadas);
+  timerAlertaAtrasadas = setTimeout(enviarAlertaAtrasadas, ESPERA_AGRUPAR_ATRASADAS_MS);
+}
+
+async function enviarAlertaAtrasadas() {
+  timerAlertaAtrasadas = null;
+  if (atrasadasPendentes.size === 0) return;
+  const espera = INTERVALO_MIN_ALERTA_ATRASADAS_MS - (Date.now() - ultimoAlertaAtrasadasEm);
+  if (espera > 0) {
+    timerAlertaAtrasadas = setTimeout(enviarAlertaAtrasadas, espera);
+    return;
+  }
+  const itens = [...atrasadasPendentes.entries()];
+  atrasadasPendentes.clear();
+  ultimoAlertaAtrasadasEm = Date.now();
+
+  const linhas = itens.slice(0, 10)
+    .map(([tel, i]) => `• ${tel} — "${i.trecho}" (há ~${formatarIdade(i.idadeSegundos)})`);
+  const resto = itens.length > 10 ? `\n…e mais ${itens.length - 10}.` : '';
+  const mensagem =
+    `⚠️ *Alerta FisioBot — mensagens atrasadas*\n\n` +
+    `${itens.length} paciente(s) mandaram mensagem que chegou com atraso (a conexão do WhatsApp provavelmente caiu e voltou) e *o bot não respondeu*:\n\n` +
+    `${linhas.join('\n')}${resto}\n\n` +
+    `Vale abrir essas conversas no WhatsApp da clínica e responder manualmente. Pode haver falsos alertas se a recepção já tiver respondido pelo celular.`;
+  console.error(`[ALERTA-ATRASADAS] ${itens.length} paciente(s) com mensagem atrasada sem resposta: ${itens.map(([t]) => t).join(', ')}`);
+  try {
+    if (global.enviarAlertaAdmin) await global.enviarAlertaAdmin(mensagem);
+  } catch (err) {
+    console.error('[ALERTA-ATRASADAS] Falha ao enviar o alerta:', err.message);
+  }
+}
+
 app.post('/webhook', async (req, res) => {
   try {
     const body = req.body;
@@ -162,6 +264,10 @@ app.post('/webhook', async (req, res) => {
       const idadeSegundos = Date.now() / 1000 - Number(messageTimestamp);
       if (idadeSegundos > 60) {
         console.log(`[HISTORICO-IGNORADO] Evento com ${Math.round(idadeSegundos)}s de idade ignorado — replay de histórico, não mensagem ao vivo.`);
+        // Não responde (continua sendo replay), mas avisa se parecer uma mensagem
+        // real de paciente que ficou sem resposta (ver registrarMensagemAtrasada).
+        registrarMensagemAtrasada(body, remoteJidBruto, idadeSegundos)
+          .catch(err => console.error('[ATRASADAS] Erro ao avaliar mensagem atrasada:', err.message));
         return res.sendStatus(200);
       }
     }
@@ -218,6 +324,11 @@ app.post('/webhook', async (req, res) => {
 
       const textoEnviado = body.data?.message?.conversation ||
                            body.data?.message?.extendedTextMessage?.text || '';
+
+      if (detectarAgendamentoPelaRecepcao(textoEnviado)) {
+        await marcarResultadoRecepcao(telefone);
+        console.log(`[RECEPCAO-AGENDOU] Provável agendamento fechado pela recepção com ${telefone}`);
+      }
 
       if (detectarEncerramentoRecepcao(textoEnviado)) {
         await marcarNaoReativar(telefone);
@@ -298,6 +409,7 @@ app.post('/webhook', async (req, res) => {
       console.log(`Mensagem de ${telefone}: ${textoFinal}`);
       ultimaMensagemRecebidaEm = Date.now();
       alertaSilencioEnviado = false;
+      alertaSilencioLongoEnviado = false;
       houveFalhaConexaoRecente = false;
 
       limparTimeouts(telefone);
@@ -357,6 +469,9 @@ app.get('/setup-db', async (req, res) => {
     await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS etapa TEXT`);
     await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS criado_em TIMESTAMP DEFAULT NOW()`);
     await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW()`);
+    await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS origem TEXT`);
+    await pool.query(`ALTER TABLE conversas ADD COLUMN IF NOT EXISTS resultado_humano TEXT`);
+    await pool.query(`ALTER TABLE leads ADD COLUMN IF NOT EXISTS origem TEXT`);
     res.json({ ok: true, mensagem: 'Banco configurado com sucesso!' });
   } catch (err) {
     res.json({ ok: false, erro: err.message });
@@ -475,22 +590,60 @@ async function verificarConexaoEvolutionAPI() {
   }
 }
 
-// Camada 2: silêncio de mensagens SÓ vira alerta se, durante essa mesma
-// janela, a camada 1 também tiver detectado alguma falha de conexão — ou
-// seja, precisa das DUAS evidências juntas pra soar como intervenção
-// necessária. Um dia calmo sozinho (silêncio sem nenhuma falha de conexão)
-// não gera mensagem nenhuma pro celular.
-const JANELA_SILENCIO_SUSPEITO = 2 * 60 * 60 * 1000; // 2h
+// Camada 2: silêncio de mensagens em horário comercial. Dois níveis:
+//  - 2h de silêncio + falha de conexão detectada na camada 1 → alerta forte.
+//  - 5h de silêncio, mesmo SEM falha de conexão → alerta suave. Foi o que
+//    faltou em 7-9/12/2026: a conexão aparecia como "open" enquanto as mensagens
+//    chegavam como replay e eram descartadas, então só o silêncio denunciava, e
+//    o alerta antigo só soou depois de ~43h.
+// O silêncio só conta o horário comercial de hoje (a contagem começa às 7h),
+// senão toda manhã o "silêncio da noite" dispararia o alerta.
+// Com ~4-5 pacientes por dia, 5h evita alarme falso em dia calmo; ajuste
+// JANELA_SILENCIO_LONGO se quiser mais ou menos sensível.
+const JANELA_SILENCIO_SUSPEITO = 2 * 60 * 60 * 1000; // 2h (com falha de conexão)
+const JANELA_SILENCIO_LONGO = 5 * 60 * 60 * 1000;    // 5h (mesmo sem falha de conexão)
 let alertaSilencioEnviado = false;
+let alertaSilencioLongoEnviado = false;
+
+// 7h de São Paulo de hoje, em ms (UTC-3 fixo: o Brasil não tem horário de verão desde 2019).
+function inicioDoExpedienteHoje() {
+  const partes = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const ano = parseInt(partes.find(p => p.type === 'year').value, 10);
+  const mes = parseInt(partes.find(p => p.type === 'month').value, 10);
+  const dia = parseInt(partes.find(p => p.type === 'day').value, 10);
+  return Date.UTC(ano, mes - 1, dia, 10, 0, 0);
+}
+
+function formatarDuracaoMin(minutos) {
+  const h = Math.floor(minutos / 60);
+  const m = minutos % 60;
+  return h > 0 ? `${h}h${String(m).padStart(2, '0')}` : `${m} min`;
+}
+
 function verificarSilencioSuspeito() {
-  if (!dentroDoHorarioComercial()) return;
-  const tempoSemMensagem = Date.now() - ultimaMensagemRecebidaEm;
+  if (!dentroDoHorarioComercial()) {
+    // Fora do expediente: zera os avisos, pra poder alertar de novo no próximo dia útil
+    alertaSilencioEnviado = false;
+    alertaSilencioLongoEnviado = false;
+    return;
+  }
+  const referencia = Math.max(ultimaMensagemRecebidaEm, inicioDoExpedienteHoje());
+  const tempoSemMensagem = Date.now() - referencia;
+  const duracao = formatarDuracaoMin(Math.round(tempoSemMensagem / 60000));
+
   if (tempoSemMensagem > JANELA_SILENCIO_SUSPEITO && houveFalhaConexaoRecente) {
-    const minutos = Math.round(tempoSemMensagem / 60000);
     alertarInstabilidade(
-      `Nenhuma mensagem de paciente processada nos últimos ${minutos} minutos, em plena hora comercial — e a conexão com a Evolution API também apresentou falha nesse período. Forte indício de mensagens se perdendo antes de chegar no bot.`,
+      `Nenhuma mensagem de paciente processada há ${duracao} em horário comercial — e a conexão com a Evolution API também apresentou falha nesse período. Forte indício de mensagens se perdendo antes de chegar no bot.`,
       () => alertaSilencioEnviado,
       () => { alertaSilencioEnviado = true; }
+    );
+  } else if (tempoSemMensagem > JANELA_SILENCIO_LONGO) {
+    alertarInstabilidade(
+      `Nenhuma mensagem de paciente processada há ${duracao} em horário comercial. Pode ser só um período calmo, mas vale conferir se o WhatsApp da clínica está recebendo mensagens.`,
+      () => alertaSilencioLongoEnviado,
+      () => { alertaSilencioLongoEnviado = true; }
     );
   }
 }
