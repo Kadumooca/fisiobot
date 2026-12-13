@@ -193,13 +193,21 @@ async function processarMensagem(telefone, mensagem) {
   }
 }
 
+// O botão de WhatsApp dos sites (Join.chat) manda no fim da mensagem um trecho
+// "[ref: URL-da-página]" com os parâmetros de campanha (gclid, utm...). Ele
+// serve só pra identificar a origem do lead (registrarConversa lê a mensagem
+// original) e é removido antes de a Lissa/fluxo verem o texto.
+function removerReferenciaOrigem(mensagem) {
+  return mensagem.replace(/\s*\[ref:[^\]]*\]/gi, '');
+}
+
 async function processarMensagemInterna(telefone, mensagem) {
-  const texto = mensagem.trim();
+  const texto = removerReferenciaOrigem(mensagem).trim();
   const textoLower = texto.toLowerCase();
   const sessao = await getSessao(telefone);
 
   await marcarRespondeuRemarketing(telefone);
-  await registrarConversa(telefone, texto);
+  await registrarConversa(telefone, mensagem);
 
   if (FRASES_NAO_REATIVAR.some(f => textoLower.includes(f))) {
     await marcarNaoReativar(telefone);
